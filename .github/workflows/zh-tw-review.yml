@@ -86,6 +86,15 @@ jobs:
             - last line: `合併這個 PR 即代表文案確認，合併後會自動建立 draft release。`
             Keep it short. Do not list entries that are fine.
 
+      # The action hides Claude's own error text unless show_full_output is on, which also prints file contents.
+      - name: Show why Claude stopped
+        if: failure()
+        run: |
+          file="$RUNNER_TEMP/claude-execution-output.json"
+          [ -f "$file" ] || exit 0
+          jq -r 'if type == "array" then (map(select(.type == "result")) | last) else . end
+                 | {subtype, is_error, result, errors}' "$file"
+
   comment:
     name: Post the review
     needs: review
