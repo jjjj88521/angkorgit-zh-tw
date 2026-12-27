@@ -77,6 +77,7 @@ export interface HostingAccount extends HostingAccountRef {
   verifiedAt?: number | null;
   expiresAt?: string | null;
   isDefault?: boolean;
+  allowHttp?: boolean;
 }
 
 export interface CliToolStatus {
@@ -263,6 +264,18 @@ function demoHooksInWorktree(): boolean {
 
 const DEMO_PUSH_REJECTED = 'angkorgit-demo-push-rejected';
 const DEMO_CHECKOUT = 'angkorgit-demo-checkout';
+
+const DEMO_FILE_CHANGED = 'angkorgit-demo-file-changed';
+
+function demoFileChanged(): boolean {
+  try {
+    const changed = localStorage.getItem(DEMO_FILE_CHANGED) === '1';
+    localStorage.removeItem(DEMO_FILE_CHANGED);
+    return changed;
+  } catch {
+    return false;
+  }
+}
 
 function demoCheckoutMovesHead(): boolean {
   try {
@@ -527,12 +540,15 @@ export const ipc = {
     return invoke('discard_line', { path, file, kind, lineNo });
   },
   async readFile(path: string, file: string): Promise<string> {
-    if (!isTauri()) return '// demo mode — editing is available in the desktop app\n';
+    if (!isTauri()) return demo.demoReadFile(file);
     return invoke('read_file', { path, file });
   },
-  async writeFile(path: string, file: string, content: string): Promise<void> {
-    if (!isTauri()) return;
-    return invoke('write_file', { path, file, content });
+  async writeFile(path: string, file: string, content: string, expected: string | null): Promise<void> {
+    if (!isTauri()) {
+      if (demoFileChanged()) demo.demoWriteFile(file, 'edited somewhere else\n', null);
+      return demo.demoWriteFile(file, content, expected);
+    }
+    return invoke('write_file', { path, file, content, expected });
   },
   async openPath(target: string): Promise<void> {
     if (!isTauri()) return;
@@ -745,6 +761,8 @@ export const ipc = {
   async fetch(path: string, remote: string, tags: boolean, prune: boolean): Promise<OpOutcome> {
     if (!isTauri()) {
       await delay(400);
+      const host = demo.demoKeepsHttp();
+      if (host) demoEmit('account-http-kept', host);
       return { status: 'ok', message: `Fetched ${remote} (demo)` };
     }
     return invoke('remote_fetch', { path, remote, tags, prune });
@@ -1034,16 +1052,7 @@ export const ipc = {
     return invoke('ssh_key_generate', { path, comment });
   },
   async accountList(): Promise<HostingAccount[]> {
-    if (!isTauri())
-      return [
-        {
-          host: 'github.com',
-          username: 'demo-user',
-          provider: 'github',
-          verified: true,
-          isDefault: true,
-        },
-      ];
+    if (!isTauri()) return demo.demoAccounts();
     return invoke('account_list');
   },
   async accountRepositories(account: HostingAccount, cursor?: RepositoryCursor | null): Promise<AccountRepositoryPage> {
@@ -1058,9 +1067,14 @@ export const ipc = {
     token: string,
     verified: boolean,
     email?: string | null,
+    allowHttp = false,
   ): Promise<HostingAccount[]> {
-    if (!isTauri()) return [{ host, username, provider, verified, email, isDefault: true }];
-    return invoke('account_add', { host, username, provider, token, verified, email: email ?? null });
+    if (!isTauri()) return [{ host, username, provider, verified, email, allowHttp, isDefault: true }];
+    return invoke('account_add', { host, username, provider, token, verified, email: email ?? null, allowHttp });
+  },
+  async accountSetAllowHttp(host: string, username: string, allowed: boolean): Promise<HostingAccount[]> {
+    if (!isTauri()) return demo.demoAllowHttp(host, username, allowed);
+    return invoke('account_set_allow_http', { host, username, allowed });
   },
   async accountRemove(host: string, username: string): Promise<HostingAccount[]> {
     if (!isTauri()) return [];
@@ -1071,13 +1085,7 @@ export const ipc = {
     return invoke('account_set_default', { host, username });
   },
   async accountCheck(host: string, username: string): Promise<AccountCheckResult> {
-    if (!isTauri()) {
-      return {
-        status: 'ok',
-        expiresAt: null,
-        accounts: [{ host, username, provider: 'github', verified: true, isDefault: true }],
-      };
-    }
+    if (!isTauri()) return demo.demoAccountCheck(host, username);
     return invoke('account_check', { host, username });
   },
 

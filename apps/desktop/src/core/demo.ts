@@ -1,4 +1,4 @@
-import type { EditorInfo } from './ipc';
+import type { AccountCheckResult, EditorInfo, HostingAccount } from './ipc';
 import type { AccountRepository } from '@angkorgit/core';
 import type { BlameHunk, FileBlame } from '@angkorgit/core';
 import type {
@@ -71,7 +71,7 @@ function makeCommits(count: number): CommitInfo[] {
       summary: isMerge
         ? `Merge branch 'feature/lane-${i % 5}'`
         : SUBJECTS[i % SUBJECTS.length],
-      body: i % 6 === 0 ? 'Detailed explanation of the change,\nwrapped at 72 columns.' : '',
+      body: i % 6 === 0 ? 'Rows outside the viewport were still measured on every scroll, so a long\nhistory dropped frames.\n\n- keep the measured height of a row until its content changes, instead of\n  asking the browser again\n- skip rows that never mounted' : '',
       author: { ...author, time: now - i * 5400 },
       committer: { ...author, time: now - i * 5400 },
       parents: i === count - 1 ? [] : parents,
@@ -716,6 +716,48 @@ const demoPull = (
   base: { ref: 'main' },
 });
 
+let demoAllowsHttp = false;
+let demoHttpDecided = false;
+
+function demoSelfHosted(): string | null {
+  return typeof localStorage === 'undefined' ? null : localStorage.getItem('angkorgit-demo-self-hosted');
+}
+
+export function demoKeepsHttp(): string | null {
+  if (demoSelfHosted() !== 'older' || demoHttpDecided) return null;
+  demoHttpDecided = true;
+  demoAllowsHttp = true;
+  return 'gitlab.example.com';
+}
+
+export function demoAccounts(): HostingAccount[] {
+  const accounts: HostingAccount[] = [
+    { host: 'github.com', username: 'demo-user', provider: 'github', verified: true, isDefault: true },
+  ];
+  if (demoSelfHosted() !== null) {
+    accounts.push({
+      host: 'gitlab.example.com',
+      username: 'demo-dev',
+      provider: 'gitlab-self',
+      verified: true,
+      isDefault: true,
+      allowHttp: demoAllowsHttp,
+    });
+  }
+  return accounts;
+}
+
+export function demoAllowHttp(host: string, username: string, allowed: boolean): HostingAccount[] {
+  if (host === 'gitlab.example.com' && username === 'demo-dev') demoAllowsHttp = allowed;
+  return demoAccounts();
+}
+
+export function demoAccountCheck(host: string, username: string): AccountCheckResult {
+  const account = demoAccounts().find((a) => a.host === host && a.username === username);
+  const blocked = account?.provider === 'gitlab-self' && !account.allowHttp;
+  return { status: blocked ? 'unreachable' : 'ok', expiresAt: null, accounts: demoAccounts() };
+}
+
 export const demoAccountRepositories: AccountRepository[] = ['demo/angkorgit', 'demo/temple-ui']
   .map((fullName) => ({ fullName, cloneUrl: `https://github.com/${fullName}.git` }));
 
@@ -866,6 +908,19 @@ export function demoFileContents(file: string): FileDiff {
     additions: 0,
     deletions: 0,
   };
+}
+
+const demoFiles = new Map<string, string>();
+
+export function demoReadFile(file: string): string {
+  return demoFiles.get(file) ?? `demo contents of ${file}\n`;
+}
+
+export function demoWriteFile(file: string, content: string, expected: string | null): void {
+  if (expected !== null && expected !== demoReadFile(file)) {
+    throw { code: 'file_changed', message: `${file} changed on disk since you opened it` };
+  }
+  demoFiles.set(file, content);
 }
 
 export function demoPullPreview(scenario: 'conflicts' | 'local' | null, remote: string): PullPreview {
