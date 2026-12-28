@@ -1,6 +1,6 @@
 use base64::Engine;
 
-use crate::core::accounts;
+use crate::core::accounts::{self, Transport};
 use crate::error::{AppError, AppResult};
 use crate::http::{HttpRequest, HttpResponse};
 
@@ -69,13 +69,21 @@ fn missing_account_message(host: &str, has_metadata: bool) -> String {
     }
 }
 
+fn no_token_message(host: &str, transport: Transport) -> String {
+    (transport == Transport::Http)
+        .then(|| accounts::http_blocked_message(host))
+        .flatten()
+        .unwrap_or_else(|| missing_account_message(host, accounts::has_account(host)))
+}
+
 pub async fn request(
     repo_path: Option<String>,
     host: String,
     mut request: HttpRequest,
 ) -> AppResult<HttpResponse> {
-    let url_host = accounts::host_of_url(&request.url)
-        .ok_or_else(|| AppError::other("forge requests need an absolute http(s) URL"))?;
+    request.url = crate::http::prefer_https(&request.url).await;
+    let (url_host, transport) = accounts::token_target(&request.url)
+        .ok_or_else(|| AppError::other("a forge request needs an https or http address"))?;
     if !url_host_allowed(&host, &url_host) {
         return Err(AppError::other(format!(
             "forge request to {url_host} does not match the remote host {host}"
@@ -84,12 +92,15 @@ pub async fn request(
 
     let headers = tauri::async_runtime::spawn_blocking({
         let host = host.clone();
+        let url = request.url.clone();
         move || -> AppResult<Vec<(String, String)>> {
             let preferred = bound_username(repo_path.as_deref(), &host);
-            let (account, token) = accounts::account_with_token(&host, preferred.as_deref())
-                .ok_or_else(|| {
-                    AppError::other(missing_account_message(&host, accounts::has_account(&host)))
-                })?;
+            if repo_path.is_some() {
+                accounts::keep_http_for_older_accounts(&url);
+            }
+            let (account, token) =
+                accounts::account_with_token(&host, preferred.as_deref(), transport)
+                    .ok_or_else(|| AppError::other(no_token_message(&host, transport)))?;
             auth_headers(&account.provider, &token, account.email.as_deref())
         }
     })

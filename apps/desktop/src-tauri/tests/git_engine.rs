@@ -205,6 +205,181 @@ fn saved_account_clone_looks_up_the_exact_keychain_entry_and_writes_a_local_bind
     );
 }
 
+#[test]
+fn a_plain_http_remote_keeps_working_for_older_accounts_and_needs_allow_http_for_new_ones() {
+    const CHILD: &str = "ANGKORGIT_TEST_PLAIN_HTTP_ACCOUNT";
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_plain_http_remote_keeps_working_for_older_accounts_and_needs_allow_http_for_new_ones",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    struct TokenKeychain;
+    impl keyring::credential::CredentialBuilderApi for TokenKeychain {
+        fn build(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+        ) -> keyring::Result<Box<keyring::Credential>> {
+            use keyring::credential::CredentialApi;
+            let entry = keyring::mock::MockCredential::default();
+            entry.set_password("secret-token")?;
+            Ok(Box::new(entry))
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+    keyring::set_default_credential_builder(Box::new(TokenKeychain));
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    std::thread::spawn({
+        let requests = requests.clone();
+        move || {
+            use std::io::{Read, Write};
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    match stream.read(&mut byte) {
+                        Ok(1) => head.push(byte[0]),
+                        _ => break,
+                    }
+                }
+                requests
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&head).to_string());
+                let _ = stream.write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        }
+    });
+
+    let settings = tempfile::tempdir().unwrap();
+    core::accounts::CONFIG_DIR
+        .set(settings.path().to_path_buf())
+        .unwrap();
+    let account_file = settings.path().join("accounts.json");
+    let save_account = |extra: serde_json::Value| {
+        let mut account = serde_json::json!(
+            { "host": host, "username": "work", "provider": "gitlab-self", "isDefault": true }
+        );
+        for (key, value) in extra.as_object().unwrap() {
+            account[key] = value.clone();
+        }
+        std::fs::write(&account_file, serde_json::json!([account]).to_string()).unwrap();
+    };
+    let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let heard = kept.clone();
+    assert!(core::accounts::HTTP_KEPT_LISTENER
+        .set(Box::new(move |host| heard
+            .lock()
+            .unwrap()
+            .push(host.into())))
+        .is_ok());
+    unsafe {
+        git2::opts::set_search_path(git2::ConfigLevel::Global, settings.path()).unwrap();
+    }
+    core::set_credential_prefs(None, false, false);
+
+    let repo = TempRepo::new();
+    core::remote_add(
+        repo.path(),
+        "origin",
+        &format!("http://{host}/group/project.git"),
+    )
+    .unwrap();
+    let fetch = || {
+        requests.lock().unwrap().clear();
+        let error = core::fetch(repo.path(), "origin", false, false)
+            .expect_err("the test server refuses every request")
+            .to_string();
+        let seen = requests.lock().unwrap().clone();
+        assert!(!seen.is_empty(), "the fetch never reached the test server");
+        let sent = seen
+            .iter()
+            .any(|request| request.to_ascii_lowercase().contains("\r\nauthorization:"));
+        (error, sent)
+    };
+
+    save_account(serde_json::json!({ "allowHttp": false }));
+    let (error, sent) = fetch();
+    assert!(!sent, "a token went out over plain http");
+    assert!(error.contains("Allow http"), "{error}");
+
+    core::accounts::set_allow_http(&host, "work", true).unwrap();
+    let (error, sent) = fetch();
+    assert!(sent, "the allowed account was not used: {error}");
+    assert!(!error.contains("Allow http"), "{error}");
+
+    core::accounts::set_allow_http(&host, "work", false).unwrap();
+    let (error, sent) = fetch();
+    assert!(!sent, "a token went out after http was turned off again");
+    assert!(error.contains("Allow http"), "{error}");
+    assert!(kept.lock().unwrap().is_empty());
+
+    save_account(serde_json::json!({}));
+    let (error, sent) = fetch();
+    assert!(
+        sent,
+        "an account saved by an older version stopped working: {error}"
+    );
+    assert_eq!(core::accounts::list()[0].allow_http, Some(true));
+    assert_eq!(kept.lock().unwrap().join(","), host);
+    let (_, sent) = fetch();
+    assert!(sent);
+    assert_eq!(kept.lock().unwrap().len(), 1, "it is announced once");
+
+    save_account(serde_json::json!({}));
+    repo.write("a.txt", "one\n");
+    commit_all(&repo, "first");
+    let branch = core::repo_info(repo.path()).unwrap().head_branch.unwrap();
+    assert!(core::push(
+        repo.path(),
+        "origin",
+        Some(&branch),
+        false,
+        false,
+        false,
+        true
+    )
+    .is_err());
+    assert_eq!(core::accounts::list()[0].allow_http, Some(true));
+
+    save_account(serde_json::json!({ "host": "127.0.0.1" }));
+    let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed = unused.local_addr().unwrap();
+    drop(unused);
+    core::remote_add(
+        repo.path(),
+        "secure",
+        &format!("https://{closed}/group/project.git"),
+    )
+    .unwrap();
+    assert!(core::fetch(repo.path(), "secure", false, false).is_err());
+    assert_eq!(core::accounts::list()[0].allow_http, None);
+}
+
 fn commit_all(repo: &TempRepo, message: &str) -> String {
     core::stage_all(repo.path()).unwrap();
     core::commit(repo.path(), message, false).unwrap().oid
@@ -8031,4 +8206,332 @@ fn worktree_add_runs_post_checkout_inside_the_new_worktree() {
     );
     assert!(dir.join("post-checkout-ran-here").exists());
     assert!(!repo.dir.join("post-checkout-ran-here").exists());
+}
+
+fn plain_history(repo: &TempRepo, skip: usize, limit: usize) -> Vec<String> {
+    core::history(
+        repo.path(),
+        core::HistoryQuery {
+            skip,
+            limit,
+            search: None,
+            author: None,
+            branch: None,
+        },
+    )
+    .unwrap()
+    .commits
+    .into_iter()
+    .map(|commit| commit.summary)
+    .collect()
+}
+
+#[test]
+fn remembered_history_order_follows_commits_branches_resets_and_stashes() {
+    let repo = TempRepo::new();
+    repo.write("a.txt", "1\n");
+    let first = commit_all(&repo, "one");
+    repo.write("a.txt", "2\n");
+    commit_all(&repo, "two");
+    assert_eq!(plain_history(&repo, 0, 10), ["two", "one"]);
+    assert_eq!(plain_history(&repo, 1, 10), ["one"]);
+
+    repo.write("a.txt", "3\n");
+    let third = commit_all(&repo, "three");
+    assert_eq!(plain_history(&repo, 0, 10), ["three", "two", "one"]);
+
+    core::branch_create(repo.path(), "side", Some(&third), false).unwrap();
+    core::reset(repo.path(), &first, "hard").unwrap();
+    assert_eq!(plain_history(&repo, 0, 10), ["three", "two", "one"]);
+    let raw = git2::Repository::open(repo.path()).unwrap();
+    raw.find_branch("side", git2::BranchType::Local)
+        .unwrap()
+        .delete()
+        .unwrap();
+    assert_eq!(plain_history(&repo, 0, 10), ["one"]);
+
+    repo.write("a.txt", "wip\n");
+    core::stash_create(repo.path(), Some("later"), false, &[]).unwrap();
+    assert_eq!(plain_history(&repo, 0, 10).len(), 2);
+    core::stash_pop(repo.path(), 0).unwrap();
+    assert_eq!(plain_history(&repo, 0, 10), ["one"]);
+}
+
+#[test]
+fn file_history_matches_git_log_through_folders_deletes_and_replacements() {
+    let repo = TempRepo::new();
+    std::fs::create_dir_all(repo.dir.join("src/deep")).unwrap();
+    repo.write("src/deep/a.txt", "1\n");
+    repo.write("other.txt", "1\n");
+    commit_all(&repo, "add");
+    repo.write("other.txt", "2\n");
+    commit_all(&repo, "unrelated");
+    repo.write("src/deep/a.txt", "2\n");
+    commit_all(&repo, "change");
+    std::fs::remove_dir_all(repo.dir.join("src/deep")).unwrap();
+    repo.write("src/deep", "a file where the folder was\n");
+    commit_all(&repo, "replace the folder");
+    std::fs::remove_file(repo.dir.join("src/deep")).unwrap();
+    std::fs::create_dir_all(repo.dir.join("src/deep")).unwrap();
+    repo.write("src/deep/a.txt", "2\n");
+    commit_all(&repo, "bring it back");
+    let ours: Vec<String> = core::file_history(repo.path(), "src/deep/a.txt", 50, 0)
+        .unwrap()
+        .commits
+        .into_iter()
+        .map(|commit| commit.summary)
+        .collect();
+    let git = Command::new("git")
+        .args(["log", "--format=%s", "--", "src/deep/a.txt"])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    let expected: Vec<String> = String::from_utf8_lossy(&git.stdout)
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(ours, expected);
+    assert_eq!(ours.len(), 4);
+}
+
+#[test]
+fn ahead_and_behind_stay_right_while_both_sides_move() {
+    let repo = TempRepo::new();
+    repo.write("a.txt", "1\n");
+    let base = commit_all(&repo, "base");
+    let raw = git2::Repository::open(repo.path()).unwrap();
+    let head = raw.head().unwrap().shorthand().unwrap().to_string();
+    core::remote_add(repo.path(), "origin", "https://example.invalid/x.git").unwrap();
+    let track = |oid: &str| {
+        raw.reference(
+            &format!("refs/remotes/origin/{head}"),
+            git2::Oid::from_str(oid).unwrap(),
+            true,
+            "move",
+        )
+        .unwrap();
+    };
+    track(&base);
+    raw.find_branch(&head, git2::BranchType::Local)
+        .unwrap()
+        .set_upstream(Some(&format!("origin/{head}")))
+        .unwrap();
+    let counts = || {
+        let status = core::status(repo.path()).unwrap();
+        let branch = core::branches(repo.path())
+            .unwrap()
+            .into_iter()
+            .find(|b| b.is_head)
+            .unwrap();
+        assert_eq!((branch.ahead, branch.behind), (status.ahead, status.behind));
+        (status.ahead, status.behind)
+    };
+    assert_eq!(counts(), (0, 0));
+    repo.write("a.txt", "2\n");
+    let next = commit_all(&repo, "next");
+    assert_eq!(counts(), (1, 0));
+    assert_eq!(counts(), (1, 0));
+    track(&next);
+    core::reset(repo.path(), &base, "hard").unwrap();
+    assert_eq!(counts(), (0, 1));
+}
+
+#[test]
+fn refreshing_the_index_keeps_staged_work_and_yields_to_another_git() {
+    let repo = TempRepo::new();
+    repo.write("a.txt", "1\n");
+    repo.write("b.txt", "1\n");
+    commit_all(&repo, "base");
+    repo.write("b.txt", "staged\n");
+    core::stage_file(repo.path(), "b.txt").unwrap();
+    let touched = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(repo.dir.join("a.txt"))
+        .unwrap()
+        .set_modified(touched)
+        .unwrap();
+    let seconds = touched
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i32;
+    let recorded = || {
+        let raw = git2::Repository::open(repo.path()).unwrap();
+        let index = raw.index().unwrap();
+        let entry = index.get_path(std::path::Path::new("a.txt"), 0).unwrap();
+        entry.mtime.seconds()
+    };
+    assert_ne!(recorded(), seconds);
+
+    let lock = repo.dir.join(".git/index.lock");
+    std::fs::write(&lock, "").unwrap();
+    core::refresh_index(repo.path());
+    assert_ne!(recorded(), seconds);
+    assert!(lock.exists());
+    std::fs::remove_file(&lock).unwrap();
+
+    assert!(core::refresh_index(repo.path()));
+    assert_eq!(recorded(), seconds);
+    let status = core::status(repo.path()).unwrap();
+    assert_eq!(status.files.len(), 1);
+    assert_eq!(status.files[0].path, "b.txt");
+    assert!(status.files[0].staged.is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn links_are_stashed_discarded_and_restored_as_links() {
+    use std::os::unix::fs::symlink;
+    let repo = TempRepo::new();
+    repo.write("a.txt", "1\n");
+    commit_all(&repo, "base");
+    let link = repo.dir.join("dangling");
+    let present = || link.symlink_metadata().is_ok();
+
+    symlink("nowhere", &link).unwrap();
+    core::stash_create(repo.path(), Some("link"), true, &["dangling".to_string()]).unwrap();
+    assert!(!present(), "the stashed link was left in the working copy");
+    core::stash_restore_files(repo.path(), 0, &["dangling".to_string()]).unwrap();
+    assert_eq!(
+        std::fs::read_link(&link).unwrap(),
+        std::path::Path::new("nowhere")
+    );
+
+    core::discard_file(repo.path(), "dangling").unwrap();
+    assert!(!present());
+    symlink("nowhere", &link).unwrap();
+    core::discard_all(repo.path()).unwrap();
+    assert!(!present());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_file_is_never_read_or_written_outside_the_repository() {
+    use std::os::unix::fs::symlink;
+    let repo = TempRepo::new();
+    repo.write("a.txt", "1\n");
+    commit_all(&repo, "base");
+    let elsewhere = tempfile::tempdir().unwrap();
+    let secret = elsewhere.path().join("secret");
+    std::fs::write(&secret, "private").unwrap();
+    symlink(&secret, repo.dir.join("link")).unwrap();
+    symlink(elsewhere.path(), repo.dir.join("folder")).unwrap();
+
+    assert!(core::conflict_read(repo.path(), "link").is_err());
+    assert!(core::conflict_resolve(repo.path(), "link", "merged").is_err());
+    assert!(core::conflict_resolve(repo.path(), "folder/secret", "merged").is_err());
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), "private");
+    let shown = core::file_contents(repo.path(), "link", None).unwrap();
+    assert_eq!(
+        shown.hunks[0].lines[0].content,
+        secret.to_string_lossy().to_string()
+    );
+    assert!(core::file_contents(repo.path(), "folder/secret", None).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn refreshing_the_index_never_runs_a_command_from_the_repository_config() {
+    let repo = TempRepo::new();
+    repo.write("a.txt", "1\n");
+    repo.write(".gitattributes", "*.txt filter=planted\n");
+    commit_all(&repo, "base");
+    let marker = repo.dir.join(".git/ran");
+    let command = format!("touch '{}'; cat", marker.display());
+    let touch = |seconds: u64| {
+        std::fs::File::options()
+            .write(true)
+            .open(repo.dir.join("a.txt"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(seconds))
+            .unwrap();
+    };
+    let raw = git2::Repository::open(repo.path()).unwrap();
+    let mut config = raw.config().unwrap();
+
+    config.set_str("filter.planted.clean", &command).unwrap();
+    touch(3600);
+    assert!(!core::refresh_index(repo.path()));
+    assert!(!marker.exists(), "a filter from the repository config ran");
+    config.remove("filter.planted.clean").unwrap();
+
+    config.set_str("core.fsmonitor", &command).unwrap();
+    touch(7200);
+    assert!(core::refresh_index(repo.path()));
+    assert!(!marker.exists(), "the fsmonitor command ran");
+}
+
+#[test]
+fn stash_paths_never_delete_a_folder_that_took_the_place_of_a_file() {
+    let repo = TempRepo::new();
+    repo.write("a.txt", "1\n");
+    repo.write("gone.txt", "1\n");
+    commit_all(&repo, "base");
+    std::fs::remove_file(repo.dir.join("gone.txt")).unwrap();
+    core::stash_create(repo.path(), Some("s"), false, &["gone.txt".to_string()]).unwrap();
+    std::fs::remove_file(repo.dir.join("gone.txt")).unwrap();
+    std::fs::create_dir(repo.dir.join("gone.txt")).unwrap();
+    repo.write("gone.txt/keep.txt", "precious\n");
+    assert!(core::stash_restore_files(repo.path(), 0, &["gone.txt".to_string()]).is_err());
+    assert_eq!(
+        std::fs::read_to_string(repo.dir.join("gone.txt/keep.txt")).unwrap(),
+        "precious\n"
+    );
+
+    repo.write("fresh.txt", "1\n");
+    core::stage_file(repo.path(), "fresh.txt").unwrap();
+    std::fs::remove_file(repo.dir.join("fresh.txt")).unwrap();
+    std::fs::create_dir(repo.dir.join("fresh.txt")).unwrap();
+    repo.write("fresh.txt/keep.txt", "precious\n");
+    let _ = core::stash_create(repo.path(), Some("t"), false, &["fresh.txt".to_string()]);
+    assert_eq!(
+        std::fs::read_to_string(repo.dir.join("fresh.txt/keep.txt")).unwrap(),
+        "precious\n"
+    );
+}
+
+#[test]
+fn history_reports_the_full_total_and_hides_the_remote_default_pointer() {
+    let repo = TempRepo::new();
+    for n in 0..5 {
+        repo.write("a.txt", &format!("{n}\n"));
+        commit_all(&repo, &format!("commit {n}"));
+    }
+    let raw = git2::Repository::open(repo.path()).unwrap();
+    let tip = raw.head().unwrap().target().unwrap();
+    raw.reference("refs/remotes/origin/main", tip, true, "t")
+        .unwrap();
+    raw.reference_symbolic(
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+        true,
+        "t",
+    )
+    .unwrap();
+    let page = |search: Option<&str>| {
+        core::history(
+            repo.path(),
+            core::HistoryQuery {
+                skip: 0,
+                limit: 2,
+                search: search.map(String::from),
+                author: None,
+                branch: None,
+            },
+        )
+        .unwrap()
+    };
+    let first = page(None);
+    assert_eq!(
+        (first.commits.len(), first.has_more, first.total),
+        (2, true, Some(5))
+    );
+    let names: Vec<_> = first.commits[0]
+        .refs
+        .iter()
+        .map(|r| r.name.as_str())
+        .collect();
+    assert!(names.contains(&"refs/remotes/origin/main"), "{names:?}");
+    assert!(!names.contains(&"refs/remotes/origin/HEAD"), "{names:?}");
+    assert_eq!(page(Some("commit 1")).total, None);
 }

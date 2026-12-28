@@ -6,6 +6,75 @@ All notable changes to AngKorGit are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.30.0] — 2026-12-26
+
+The speed and safety release. Big repositories scroll and refresh much faster, the
+built-in editor keeps your line endings and holds on to unsaved text when you look at
+something else, and saved tokens and repository files are handled more strictly. If
+your self-hosted server only speaks HTTP, it keeps working after the update.
+
+### Added
+- **Copy as diff** (#99). Select lines in a diff, right-click and pick Copy as diff
+  to copy them with their `+`, `-` and space prefixes, ready to paste into a chat or
+  a review comment. In side by side view it copies both sides of the selected rows.
+
+### Changed
+- Much faster on big repositories. On a repository with 100,000 commits, 20,000 files
+  and 200 branches, scrolling deep into the graph went from about 530 ms a page to
+  20 ms, refreshing the branch list from 2.8 s to 0.3 s, and the history of a file that
+  rarely changes from 4.4 s to 2.9 s. When reading the status is slow because file
+  timestamps changed, AngKorGit now has Git refresh its index in the background, which
+  took that status from 1.6 s to 0.15 s.
+- A commit message that was wrapped at about 72 columns reads as normal paragraphs in
+  the commit panel, instead of breaking again in the middle of a line. Lists, code and
+  trailers stay as they are, and editing the message still shows the original.
+- The graph shows the exact number of commits instead of "200+".
+- The graph no longer shows a second "HEAD" label for the remote's default branch. It
+  looked like the place you had checked out.
+- Unsaved text in the built-in editor is kept when you open a diff, look at a file's
+  history or switch to another repository, and it is there when you come back. It is
+  still lost when you quit.
+
+### Fixed
+- The built-in editor turned Windows line endings into Unix ones when you saved, so
+  every line of the file showed up as changed. It now keeps the ending of each line.
+- Saving in the built-in editor no longer overwrites a file that something else changed
+  in the meantime. It asks first.
+- Stashing or discarding a symbolic link whose target is missing left the link in the
+  working copy. Applying one file from a stash also brings a link back as a link.
+- Recent versions of the Gemini CLI refused to start from AngKorGit with "not running in
+  a trusted directory".
+- Two open tabs with the same long folder name drew their parent folder hint over
+  the next tab, and the active one lost its close button. The hint now stays inside
+  its own tab (#94).
+- The Commit button's tooltip says "Write a summary to commit" when the summary is
+  the only thing missing, instead of just "Commit" on a disabled button (#92).
+
+### Security
+- A symbolic link in a repository can no longer make AngKorGit read or write a file
+  outside that repository, for example when resolving a conflict or editing a file.
+- Claude Code, OpenCode and Cursor are now started without the tools they do not need
+  for writing text (read only for Cursor), so text hidden in a diff cannot talk them
+  into running something. Every request also runs in its own private, empty folder.
+- The app window has a content security policy, so it only runs its own code.
+- Updated `rustls` and `cookie` to versions that fix reported vulnerabilities.
+- On Windows, Open in external app went through `cmd /C start`, so a file in a
+  repository with `&` or `%` in its name could run commands when you opened it. Files
+  now open through the system shell API and never through cmd.
+- Saved accounts are only used over HTTPS unless you allow HTTP for that account.
+  Fetch, pull and push used to pick the token by host alone, so an `http://` remote got
+  it in clear text, and GitLab checks retried over plain HTTP when HTTPS failed, which
+  someone on your network could force to read the token.
+- If you already use a self-hosted server over HTTP, it keeps working. The first time
+  you fetch, pull or push there, AngKorGit turns on Allow http for that account and
+  tells you once that the connection is not encrypted. You can turn it off in Settings,
+  Authentication.
+- New accounts start with Allow http off, and AngKorGit asks before it sends a token
+  over HTTP. Accounts on github.com, gitlab.com and bitbucket.org never use HTTP.
+- Requests that carry a token or an AI key no longer follow a redirect to another
+  host. Only the `Authorization` header was dropped before, so a GitLab token or an
+  AI API key went along with the redirect.
+
 ## [0.29.0] — 2026-12-06
 
 The clone release. The clone dialog now lists the repositories from the accounts you
@@ -2007,7 +2076,8 @@ The first release. 🏛️
 - AI assistant with pluggable providers (OpenAI, Anthropic, Gemini, Ollama,
   LM Studio): commit messages, diff/conflict explanations, PR descriptions, reviews
 
-[Unreleased]: https://github.com/cheat2001/angkorgit/compare/v0.29.0...HEAD
+[Unreleased]: https://github.com/cheat2001/angkorgit/compare/v0.30.0...HEAD
+[0.30.0]: https://github.com/cheat2001/angkorgit/compare/v0.29.0...v0.30.0
 [0.29.0]: https://github.com/cheat2001/angkorgit/compare/v0.28.0...v0.29.0
 [0.28.0]: https://github.com/cheat2001/angkorgit/compare/v0.27.0...v0.28.0
 [0.27.0]: https://github.com/cheat2001/angkorgit/compare/v0.26.0...v0.27.0

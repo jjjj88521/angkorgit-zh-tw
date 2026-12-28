@@ -39,7 +39,7 @@ test('commit search finds matches in the full graph and steps through them', asy
   await expect(search).toBeVisible({ timeout: 10_000 });
   await search.fill('virtualize');
   await expect(page.getByText(/^1 of \d+$/)).toBeVisible({ timeout: 10_000 });
-  await expect(page.getByText(/200\+ commits/)).toBeVisible();
+  await expect(page.getByText('400 commits')).toBeVisible();
   await expect(page.locator('[data-search-match="active"]')).toHaveText(/virtualize commit rows/);
   await expect(page.locator('[data-search-match]').first()).toBeVisible();
   await search.press('Enter');
@@ -153,12 +153,92 @@ test('the author box finds commits without flattening the graph', async ({ page 
   await author.fill('Dara');
   await expect(page.getByText(/^1 of \d+$/)).toBeVisible({ timeout: 10_000 });
   await expect(page.locator('[data-search-match="active"]')).toContainText('Dara Kim');
-  await expect(page.getByText(/200\+ commits/)).toBeVisible();
+  await expect(page.getByText('400 commits')).toBeVisible();
   await expect(page.locator('[data-graph-tail]').first()).toBeVisible();
   await page.getByPlaceholder('Search commits…').fill('renamed');
   await expect(page.locator('[data-search-match="active"]')).toContainText('fix(diff): handle renamed files');
   await author.press('Enter');
   await expect(page.getByText(/^2 of \d+$/)).toBeVisible();
+});
+
+test('a self-hosted account sends its token over http only after a confirmation', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('angkorgit-demo-self-hosted', '1'));
+  await page.goto('/');
+  await page.getByText('angkorgit', { exact: true }).first().click();
+  await expect(page.getByPlaceholder('Search commits…')).toBeVisible({ timeout: 10_000 });
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  const dialog = page.getByRole('dialog').first();
+  await dialog.getByRole('button', { name: 'Authentication', exact: true }).click();
+  const allow = page.getByRole('switch', { name: 'Allow http for demo-dev on gitlab.example.com' });
+  await expect(allow).not.toBeChecked();
+  await expect(page.getByRole('switch', { name: /Allow http for demo-user/ })).toHaveCount(0);
+  await expect(dialog.getByText('Could not check (offline?)')).toBeVisible();
+
+  const confirm = page.getByRole('dialog', { name: 'Send this token over http?' });
+  await allow.click();
+  await confirm.getByRole('button', { name: 'Cancel' }).click();
+  await expect(confirm).toBeHidden();
+  await expect(allow).not.toBeChecked();
+
+  await allow.click();
+  await confirm.getByRole('button', { name: 'Allow http' }).click();
+  await expect(allow).toBeChecked();
+  await expect(dialog.getByText('Could not check (offline?)')).toBeHidden();
+
+  await allow.click();
+  await expect(allow).not.toBeChecked();
+  await expect(confirm).toBeHidden();
+});
+
+test('an account from an older version keeps using http and says so once', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('angkorgit-demo-self-hosted', 'older'));
+  await page.goto('/');
+  await page.getByText('angkorgit', { exact: true }).first().click();
+  const notice = page.getByText('gitlab.example.com still connects over http');
+  await expect(notice).toHaveCount(1, { timeout: 10_000 });
+  await page.getByRole('button', { name: 'Open settings' }).click();
+  const allow = page.getByRole('switch', { name: 'Allow http for demo-dev on gitlab.example.com' });
+  await expect(allow).toBeChecked();
+  await allow.click();
+  await expect(allow).not.toBeChecked();
+});
+
+test('connecting an http only GitLab asks before the token leaves', async ({ page }) => {
+  const overHttp: Array<string | undefined> = [];
+  await page.route('https://gitlab.example.com/**', (route) => route.abort());
+  await page.route('http://gitlab.example.com/**', async (route) => {
+    const token = await route.request().headerValue('private-token');
+    overHttp.push(token ?? undefined);
+    await route.fulfill({
+      status: token ? 200 : 401,
+      headers: { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' },
+      body: JSON.stringify(token ? { username: 'dara' } : { message: '401 Unauthorized' }),
+    });
+  });
+  await page.goto('/');
+  await page.getByText('angkorgit', { exact: true }).first().click();
+  await expect(page.getByPlaceholder('Search commits…')).toBeVisible({ timeout: 10_000 });
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  const dialog = page.getByRole('dialog').first();
+  await dialog.getByRole('button', { name: 'Authentication', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Add account' }).click();
+  await dialog.getByRole('combobox').first().click();
+  await page.getByRole('option', { name: 'GitLab (self-hosted)' }).click();
+  await dialog.getByPlaceholder('gitlab.example.com').fill('gitlab.example.com');
+  await dialog.getByPlaceholder('Paste the token').fill('secret');
+  await dialog.getByRole('button', { name: 'Connect', exact: true }).click();
+
+  const confirm = page.getByRole('dialog', { name: 'Send this token over http?' });
+  await expect(confirm).toBeVisible();
+  expect(overHttp).toEqual([undefined]);
+  await confirm.getByRole('button', { name: 'Cancel' }).click();
+  await expect(dialog.getByPlaceholder('Paste the token')).toHaveValue('secret');
+  expect(overHttp).toEqual([undefined]);
+
+  await dialog.getByRole('button', { name: 'Connect', exact: true }).click();
+  await confirm.getByRole('button', { name: 'Allow http' }).click();
+  await expect(page.getByText('Connected gitlab.example.com as dara')).toBeVisible();
+  expect(overHttp).toEqual([undefined, undefined, 'secret']);
 });
 
 test('reconnecting an account opens the token form with the account prefilled', async ({ page }) => {
@@ -582,22 +662,30 @@ test('text selection in a diff survives the right-click copy menu', async ({ pag
 
   const selectRows = () =>
     page.evaluate(() => {
-      const rows = [...document.querySelectorAll('[data-diff-layer] > div')];
-      const range = document.createRange();
-      range.setStartBefore(rows[2]);
-      range.setEndAfter(rows[5]);
-      const selection = window.getSelection();
-      selection?.removeAllRanges();
-      selection?.addRange(range);
+      const visible = [...document.querySelectorAll<HTMLElement>('[data-diff-layer] [data-diff-row]')].filter((el) => {
+        const { x, y, height } = el.getBoundingClientRect();
+        return el.contains(document.elementFromPoint(x + 60, y + height / 2)) && (el.textContent ?? '').trim();
+      });
+      const texts = (el: HTMLElement) => {
+        const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+        const found: Text[] = [];
+        while (walker.nextNode()) found.push(walker.currentNode as Text);
+        return found;
+      };
+      const start = texts(visible[2])[0];
+      const end = texts(visible[5]).at(-1)!;
+      window.getSelection()?.setBaseAndExtent(start, 0, end, end.length);
+      return visible[3].dataset.diffRow;
     });
   const selectionLength = () =>
     page.evaluate(() => window.getSelection()?.toString().trim().length ?? 0);
-  const row = page.locator('[data-diff-layer] > div').nth(3);
 
-  await selectRows();
+  const row = page.locator(`[data-diff-layer] [data-diff-row="${await selectRows()}"]`);
   await row.click({ button: 'right', position: { x: 60, y: 8 } });
   const copyLine = page.getByRole('menuitem', { name: 'Copy line' });
   await expect(copyLine).toBeVisible();
+  await expect.poll(selectionLength).toBeGreaterThan(0);
+  await page.evaluate(() => window.getSelection()?.removeAllRanges());
   await expect.poll(selectionLength).toBeGreaterThan(0);
   await copyLine.click();
   await expect(copyLine).not.toBeVisible();
@@ -725,7 +813,7 @@ test('searching a hash that does not exist keeps the graph and says so', async (
   await expect(search).toBeVisible({ timeout: 10_000 });
   await search.fill('deadbeef123');
   await expect(page.getByText('No matches')).toBeVisible({ timeout: 10_000 });
-  await expect(page.getByText(/200\+ commits/)).toBeVisible();
+  await expect(page.getByText('400 commits')).toBeVisible();
 });
 
 test('mod+f focuses the commit search box', async ({ page }) => {
@@ -896,6 +984,8 @@ test('commit box separates a summary line from a smaller description', async ({ 
 
   await summary.fill('');
   await expect(page.getByRole('button', { name: /^Commit \d+ files?$/ })).toBeDisabled();
+  await page.getByRole('button', { name: /^Commit \d+ files?$/ }).locator('..').hover();
+  await expect(page.getByRole('tooltip').getByText('Write a summary to commit')).toBeVisible();
   await description.click();
   await description.fill('');
   await description.press('Backspace');
@@ -2942,6 +3032,97 @@ test('searching saved account repositories loads the remaining pages until the l
     .toHaveText('temple-labs/recent-apitemple-labs/paymentstemple-labs/old-archive');
 });
 
+test('Copy as diff copies the selected lines with their +, - and space prefixes', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async (text: string) => void ((window as unknown as { __copied: string }).__copied = text) },
+    });
+  });
+  await page.addInitScript(() => {
+    (window as unknown as { __kind: (row: HTMLElement) => string }).__kind = (row) => {
+      const pane = row.closest('[data-diff-pane]')!;
+      const bg = [...pane.querySelectorAll<HTMLElement>('[aria-hidden] > div')].find(
+        (el) => el.style.transform === row.style.transform,
+      );
+      const cls = bg?.className ?? '';
+      return cls.includes('bg-diff-add-row') ? '+' : cls.includes('bg-diff-del-row') ? '-' : ' ';
+    };
+  });
+  await page.goto('/');
+  await page.getByText('angkorgit', { exact: true }).first().click();
+  await page.getByText('palette-seed.sql').first().click();
+  await page.waitForSelector('[data-diff-layer] [data-diff-row]', { timeout: 10_000 });
+  await page.waitForTimeout(500);
+  const copied = () => page.evaluate(() => (window as unknown as { __copied: string }).__copied);
+
+  const firstChange = await page.evaluate(() => {
+    const rows = [...document.querySelectorAll<HTMLElement>('[data-diff-layer] > [data-diff-row]')];
+    const changed = rows.find((row) => (window as unknown as { __kind: (row: HTMLElement) => string }).__kind(row) !== ' ');
+    return Number(changed!.dataset.diffRow);
+  });
+  const rowsText = await page.evaluate(
+    (first) =>
+      [first - 2, first - 1, first, first + 1, first + 2].map((index) => {
+        const row = document.querySelector<HTMLElement>(`[data-diff-layer] > [data-diff-row="${index}"]`)!;
+        const prefix = (window as unknown as { __kind: (row: HTMLElement) => string }).__kind(row);
+        return `${prefix}${row.textContent}`;
+      }),
+    firstChange,
+  );
+  const rowBox = async (index: number) =>
+    (await page.locator(`[data-diff-layer] > [data-diff-row="${index}"]`).boundingBox())!;
+  const start = await rowBox(firstChange - 2);
+  const end = await rowBox(firstChange + 2);
+  await page.mouse.move(start.x + 2, start.y + start.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(end.x + 40, end.y + end.height / 2, { steps: 6 });
+  await page.mouse.up();
+  await page.mouse.click(start.x + 20, start.y + start.height / 2 + start.height, { button: 'right' });
+  await page.getByRole('menuitem', { name: 'Copy as diff' }).click();
+  await expect(page.getByText('Copied as diff')).toBeVisible();
+  expect(await copied()).toBe(rowsText.join('\n'));
+  expect(rowsText.some((line) => /^[+-]/.test(line))).toBe(true);
+
+  await page.mouse.click(start.x + 20, start.y + start.height / 2);
+  await page.mouse.click(start.x + 20, start.y + start.height / 2, { button: 'right' });
+  await expect(page.getByRole('menuitem', { name: 'Copy line' })).toBeVisible();
+  await expect(page.getByRole('menuitem', { name: 'Copy as diff' })).toHaveCount(0);
+  await page.keyboard.press('Escape');
+
+  await page.getByRole('button', { name: 'Side-by-side diff' }).click();
+  await page.waitForSelector('[data-diff-pane="new"] [data-diff-layer] [data-diff-row]');
+  await page.waitForTimeout(300);
+  await page.keyboard.press('n');
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        [...document.querySelectorAll<HTMLElement>('[data-diff-pane="new"] [data-diff-layer] > [data-diff-row]')].some(
+          (row) => (window as unknown as { __kind: (row: HTMLElement) => string }).__kind(row) === '+',
+        ),
+      ),
+    )
+    .toBe(true);
+  await page.waitForTimeout(700);
+  const pair = await page.evaluate(() => {
+    const rows = [...document.querySelectorAll<HTMLElement>('[data-diff-pane="new"] [data-diff-layer] > [data-diff-row]')];
+    const changed = rows.find((row) => (window as unknown as { __kind: (row: HTMLElement) => string }).__kind(row) === '+')!;
+    const index = Number(changed.dataset.diffRow);
+    const old = document.querySelector<HTMLElement>(`[data-diff-pane="old"] [data-diff-layer] > [data-diff-row="${index}"]`);
+    return { index, added: changed.textContent, removed: old && (window as unknown as { __kind: (row: HTMLElement) => string }).__kind(old) === '-' ? old.textContent : null };
+  });
+  const newRow = page.locator(`[data-diff-pane="new"] [data-diff-layer] > [data-diff-row="${pair.index}"]`);
+  const box = (await newRow.boundingBox())!;
+  await page.mouse.move(box.x + 2, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 120, box.y + box.height / 2, { steps: 4 });
+  await page.mouse.up();
+  await page.mouse.click(box.x + 20, box.y + box.height / 2, { button: 'right' });
+  await page.getByRole('menuitem', { name: 'Copy as diff' }).click();
+  expect(pair.removed).not.toBeNull();
+  expect(await copied()).toBe(`-${pair.removed}\n+${pair.added}`);
+});
+
 test('a diff selection keeps its lines after scrolling away and back', async ({ page }) => {
   await page.goto('/');
   await page.getByText('angkorgit', { exact: true }).first().click();
@@ -4428,6 +4609,36 @@ test('a squeezed same-name tab hint keeps a few letters instead of one', async (
   expect((await hint.boundingBox())!.width).toBeGreaterThanOrEqual(18);
 });
 
+test('a long same-name tab keeps its folder hint inside the tab', async ({ page }) => {
+  const name = 'feature-with-a-long-branch-name-for-testing';
+  const twins = [`/Users/demo/work/frontend/${name}`, `/Users/demo/work/backend/${name}`];
+  await page.addInitScript((twins) => {
+    if (sessionStorage.getItem('seeded')) return;
+    sessionStorage.setItem('seeded', '1');
+    localStorage.setItem(
+      'angkorgit-ui',
+      JSON.stringify({ state: { repoTabs: [...twins, '/Users/demo/projects/angkorgit'], worktreeTabs: [] }, version: 0 }),
+    );
+  }, twins);
+  await page.goto('/');
+  await page.getByText('angkorgit', { exact: true }).first().click();
+  await expect(page.getByPlaceholder('Search commits…')).toBeVisible({ timeout: 10_000 });
+  await page.locator(`[data-tab-path="${twins[1]}"]`).click();
+  for (const [path, folder] of [
+    [twins[0], 'frontend'],
+    [twins[1], 'backend'],
+  ]) {
+    const tab = page.locator(`[data-tab-path="${path}"]`);
+    const hint = tab.locator('[data-tab-hint]');
+    await expect(hint).toHaveText(folder);
+    const tabBox = (await tab.boundingBox())!;
+    const hintBox = (await hint.boundingBox())!;
+    expect(hintBox.x).toBeGreaterThanOrEqual(tabBox.x);
+    expect(hintBox.x + hintBox.width).toBeLessThanOrEqual(tabBox.x + tabBox.width);
+    expect(hintBox.width).toBeGreaterThanOrEqual(18);
+  }
+});
+
 test('switching between dark and light recolours every control in the same frame', async ({ page }) => {
   await page.goto('/');
   await page.getByText('angkorgit', { exact: true }).first().click();
@@ -4571,4 +4782,74 @@ test('two selected commits can be compared with the same file list and diff pane
   await expect(page.getByRole('menuitem', { name: /Cherry-pick 3 commits/ })).toBeVisible();
   await expect(page.getByRole('menuitem', { name: 'Compare these commits' })).toHaveCount(0);
   await page.keyboard.press('Escape');
+});
+
+const editDemoFile = async (page: Page, name: string) => {
+  await page.getByText(name).first().click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Edit file' }).click();
+  await expect(page.getByLabel(/^Contents of /)).toBeVisible();
+};
+
+test('the editor asks before overwriting a file that changed on disk', async ({ page }) => {
+  await page.goto('/');
+  await page.getByText('angkorgit', { exact: true }).first().click();
+  await editDemoFile(page, 'palette-seed.sql');
+  const editor = page.getByLabel(/^Contents of /);
+  const save = page.getByRole('button', { name: 'Save', exact: true });
+
+  await editor.fill('mine\n');
+  await page.evaluate(() => localStorage.setItem('angkorgit-demo-file-changed', '1'));
+  await save.click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByText('File changed on disk')).toBeVisible();
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await expect(editor).toHaveValue('mine\n');
+  await expect(page.getByText('unsaved', { exact: true })).toBeVisible();
+
+  await save.click();
+  await dialog.getByRole('button', { name: 'Overwrite' }).click();
+  await expect(page.getByText('unsaved', { exact: true })).not.toBeVisible();
+  await page.getByRole('button', { name: 'Close editor' }).click();
+  await editDemoFile(page, 'palette-seed.sql');
+  await expect(editor).toHaveValue('mine\n');
+});
+
+test('unsaved editor text survives opening a diff and switching repositories', async ({ page }) => {
+  await page.goto('/');
+  await page.getByText('angkorgit', { exact: true }).first().click();
+  await editDemoFile(page, 'palette-seed.sql');
+  const editor = page.getByLabel(/^Contents of /);
+  await editor.fill('half finished');
+
+  await page.getByText('Architecture.md').first().click();
+  await expect(page.getByRole('button', { name: 'Close diff' })).toBeVisible();
+  await expect(page.getByText('Unsaved edits to palette-seed.sql are kept')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await editDemoFile(page, 'palette-seed.sql');
+  await expect(editor).toHaveValue('half finished');
+
+  await page.keyboard.press('ControlOrMeta+p');
+  await page.getByPlaceholder(/^Search recent repositories/).fill('temple-ui');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('[role=tab][aria-selected=true]')).toContainText('temple-ui');
+  await expect(editor).not.toBeVisible();
+  await page.keyboard.press('ControlOrMeta+1');
+  await expect(editor).toHaveValue('half finished');
+
+  await page.getByRole('button', { name: 'Close editor' }).click();
+  await page.getByRole('button', { name: 'Close without saving' }).click();
+  await expect(editor).not.toBeVisible();
+  await editDemoFile(page, 'palette-seed.sql');
+  await expect(editor).not.toHaveValue('half finished');
+});
+
+test('the commit panel joins lines that were wrapped for the terminal', async ({ page }) => {
+  await page.goto('/');
+  await page.getByText('angkorgit', { exact: true }).first().click();
+  await expect(page.locator('[data-commit-count]')).toHaveText('400 commits');
+  await page.getByText('feat(graph): virtualize commit rows').first().click();
+  const body = page.locator('pre', { hasText: 'dropped frames' });
+  await expect(body).toHaveText(
+    /on every scroll, so a long history dropped frames\.\n\n- keep the measured .* instead of asking the browser again\n- skip rows that never mounted$/,
+  );
 });

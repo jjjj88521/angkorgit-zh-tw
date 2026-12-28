@@ -44,6 +44,7 @@ pub mod test_api {
         unpushed,
     };
     pub use crate::core::hooks::{repo_hooks, runner_available as hook_runner_available};
+    pub use crate::core::index_refresh::refresh as refresh_index;
     pub use crate::core::misc::{
         stash_create, stash_files, stash_list, stash_pop, stash_restore_files, tag_create,
         tag_delete, tag_list,
@@ -52,7 +53,7 @@ pub mod test_api {
     pub use crate::core::pull_preview::pull_preview;
     pub use crate::core::remote::{
         add as remote_add, checkout_remote_ref, fetch, group_update, group_update_controlled,
-        list as remote_list, pull, push, push_specs, push_tag,
+        list as remote_list, pull, push, push_specs, push_tag, set_credential_prefs,
     };
     pub use crate::core::repo::get_local_config;
     pub use crate::core::repo::{
@@ -124,6 +125,11 @@ pub fn run() {
             if let Ok(dir) = app.path().app_config_dir() {
                 let _ = core::accounts::CONFIG_DIR.set(dir);
             }
+            let notifier = app.handle().clone();
+            let _ = core::accounts::HTTP_KEPT_LISTENER.set(Box::new(move |host| {
+                use tauri::Emitter;
+                let _ = notifier.emit("account-http-kept", host);
+            }));
             let args: Vec<String> = std::env::args().collect();
             if let Some(request) = cli::parse_args(&args, None) {
                 cli::queue(request);
@@ -255,6 +261,7 @@ pub fn run() {
             commands::account_add,
             commands::account_remove,
             commands::account_set_default,
+            commands::account_set_allow_http,
             commands::account_check,
             commands::ai_key_get,
             commands::ai_key_set,

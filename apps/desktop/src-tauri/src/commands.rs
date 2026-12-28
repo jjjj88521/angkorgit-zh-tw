@@ -185,7 +185,13 @@ pub async fn repo_init(app: AppHandle, path: String) -> AppResult<RepositoryInfo
 
 #[tauri::command]
 pub async fn repo_status(path: String) -> AppResult<StatusSummary> {
-    blocking(move || repo::status(&path)).await
+    blocking(move || {
+        let started = std::time::Instant::now();
+        let summary = repo::status(&path)?;
+        crate::core::index_refresh::after_status(&path, started.elapsed());
+        Ok(summary)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -203,6 +209,10 @@ pub async fn repo_clone(
 ) -> AppResult<String> {
     let emitter = app.clone();
     let rejected_account = account.clone();
+    let url = match account {
+        Some(_) => crate::http::prefer_https(&url).await,
+        None => url,
+    };
     let cloned = blocking_post_hooks(&app, into, move |into| {
         post_hooks::clone(
             &url,
@@ -380,7 +390,8 @@ const MAX_EDITABLE_BYTES: u64 = 5 * 1024 * 1024;
 #[tauri::command]
 pub async fn read_file(path: String, file: String) -> AppResult<String> {
     blocking(move || {
-        let full = std::path::Path::new(&path).join(&file);
+        let full =
+            crate::core::worktree_path::contained_target(std::path::Path::new(&path), &file)?;
         let meta = std::fs::metadata(&full)?;
         if meta.len() > MAX_EDITABLE_BYTES {
             return Err(crate::error::AppError::other(
@@ -395,11 +406,19 @@ pub async fn read_file(path: String, file: String) -> AppResult<String> {
 }
 
 #[tauri::command]
-pub async fn write_file(path: String, file: String, content: String) -> AppResult<()> {
+pub async fn write_file(
+    path: String,
+    file: String,
+    content: String,
+    expected: Option<String>,
+) -> AppResult<()> {
     blocking(move || {
-        let full = std::path::Path::new(&path).join(&file);
-        std::fs::write(full, content)?;
-        Ok(())
+        crate::core::worktree_path::write_edited(
+            std::path::Path::new(&path),
+            &file,
+            &content,
+            expected.as_deref(),
+        )
     })
     .await
 }
@@ -407,28 +426,35 @@ pub async fn write_file(path: String, file: String, content: String) -> AppResul
 #[tauri::command]
 pub async fn open_path(path: String) -> AppResult<()> {
     blocking(move || {
-        let status = {
-            #[cfg(target_os = "macos")]
-            {
-                crate::proc::hidden("open").arg(&path).status()
-            }
-            #[cfg(target_os = "windows")]
-            {
-                crate::proc::hidden("cmd")
-                    .args(["/C", "start", "", &path])
-                    .status()
-            }
-            #[cfg(all(unix, not(target_os = "macos")))]
-            {
-                crate::proc::hidden("xdg-open").arg(&path).status()
-            }
-        }?;
-        if !status.success() {
-            return Err(crate::error::AppError::other("could not open path"));
+        #[cfg(target_os = "windows")]
+        {
+            tauri_plugin_opener::open_path(&path, None::<&str>)
+                .map_err(|_| crate::error::AppError::other("could not open path"))
         }
-        Ok(())
+        #[cfg(not(target_os = "windows"))]
+        {
+            open_with_system(&path)
+        }
     })
     .await
+}
+
+#[cfg(not(target_os = "windows"))]
+fn open_with_system(path: &str) -> AppResult<()> {
+    let status = {
+        #[cfg(target_os = "macos")]
+        {
+            crate::proc::hidden("open").arg(path).status()
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            crate::proc::hidden("xdg-open").arg(path).status()
+        }
+    }?;
+    if !status.success() {
+        return Err(crate::error::AppError::other("could not open path"));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -476,11 +502,9 @@ pub async fn reveal_path(path: String) -> AppResult<()> {
 #[tauri::command]
 pub async fn delete_file(path: String, file: String) -> AppResult<()> {
     blocking(move || {
-        let full = std::path::Path::new(&path).join(&file);
-        if full.is_file() {
-            std::fs::remove_file(full)?;
-        } else if full.is_dir() {
-            std::fs::remove_dir_all(full)?;
+        let full = crate::core::worktree_path::contained(std::path::Path::new(&path), &file)?;
+        if crate::core::worktree_path::is_present(&full) {
+            crate::core::worktree_path::remove_entry(&full)?;
         }
         Ok(())
     })
@@ -1173,6 +1197,7 @@ pub async fn account_add(
     token: String,
     verified: bool,
     email: Option<String>,
+    allowHttp: bool,
 ) -> AppResult<Vec<crate::core::accounts::AccountInfo>> {
     blocking(move || {
         crate::core::accounts::add(
@@ -1182,9 +1207,19 @@ pub async fn account_add(
             &token,
             verified,
             email.as_deref(),
+            allowHttp,
         )
     })
     .await
+}
+
+#[tauri::command]
+pub async fn account_set_allow_http(
+    host: String,
+    username: String,
+    allowed: bool,
+) -> AppResult<Vec<crate::core::accounts::AccountInfo>> {
+    blocking(move || crate::core::accounts::set_allow_http(&host, &username, allowed)).await
 }
 
 #[tauri::command]
@@ -1280,13 +1315,13 @@ pub fn cli_status() -> Option<crate::cli::CliToolStatus> {
 }
 
 #[tauri::command]
-pub fn cli_install() -> AppResult<crate::cli::CliToolStatus> {
-    crate::cli::install()
+pub async fn cli_install() -> AppResult<crate::cli::CliToolStatus> {
+    blocking(crate::cli::install).await
 }
 
 #[tauri::command]
-pub fn cli_uninstall() -> AppResult<()> {
-    crate::cli::uninstall()
+pub async fn cli_uninstall() -> AppResult<()> {
+    blocking(crate::cli::uninstall).await
 }
 
 #[tauri::command]
